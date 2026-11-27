@@ -54,6 +54,26 @@ except Exception as e:
 
 sync_tracks_lock = Lock()
 
+# Progress of the running (or last) track synchronization, read by
+# /sync/tracks/status so the page can show what is going on.
+sync_status_lock = Lock()
+sync_status = {
+    'state': 'idle',        # idle, running, done, failed
+    'current': 0,
+    'total': 0,
+    'artist': '',
+    'tracks': 0,
+    'errors': 0,
+    'started': None,
+    'finished': None,
+    'message': '',
+}
+
+
+def set_sync_status(**fields):
+    with sync_status_lock:
+        sync_status.update(fields)
+
 def get_db_connection():
     """Get database connection"""
     conn = sqlite3.connect(DB_PATH)
@@ -77,8 +97,11 @@ def _sync_tracks_from_spotify():
     """Run one Spotify track synchronization job."""
     if not sp:
         logger.error("Spotify client is not configured; cannot sync tracks")
+        set_sync_status(state='failed', message='Spotify är inte konfigurerat', finished=time.time())
         return
 
+    set_sync_status(state='running', current=0, total=0, artist='', tracks=0, errors=0,
+                    started=time.time(), finished=None, message='Startar...')
     conn = get_db_connection()
     try:
         artist_rows = conn.execute(
@@ -87,9 +110,13 @@ def _sync_tracks_from_spotify():
 
         track_count = 0
         error_count = 0
+        total = len(artist_rows)
+        set_sync_status(total=total, message='')
 
-        for row in artist_rows:
+        for i, row in enumerate(artist_rows, 1):
             urn = row['id']
+            set_sync_status(current=i, artist=row['name'] or urn, tracks=track_count, errors=error_count)
+            logger.info("[%d/%d] Syncing tracks for %s", i, total, row['name'] or urn)
 
             artist = safe_spotify_artist(sp, urn)
             if not artist:
@@ -132,8 +159,12 @@ def _sync_tracks_from_spotify():
             track_count,
             error_count,
         )
-    except Exception:
+        set_sync_status(state='done', tracks=track_count, errors=error_count, artist='',
+                        finished=time.time(),
+                        message=f'{track_count} låtar från {total} artister, {error_count} fel')
+    except Exception as e:
         logger.exception("Error syncing tracks from Spotify")
+        set_sync_status(state='failed', finished=time.time(), message=f'Fel: {e}')
     finally:
         conn.close()
 
@@ -935,6 +966,8 @@ def sync_tracks():
             if sync_tracks_lock.locked():
                 flash('En låtsynkronisering körs redan.', 'warning')
             else:
+                set_sync_status(state='running', current=0, total=0, artist='', tracks=0, errors=0,
+                                started=time.time(), finished=None, message='Startar...')
                 Thread(target=sync_tracks_from_spotify, daemon=True).start()
                 flash('Synkronisering startade i bakgrunden. Du kan lämna sidan medan jobbet körs.', 'success')
             
@@ -955,6 +988,15 @@ def sync_tracks():
                          track_count=track_count,
                          estimated_time=estimated_time,
                          spotify_configured=sp is not None)
+
+@app.route('/sync/tracks/status')
+def sync_tracks_status():
+    """Progress of the track synchronization (polled by the sync page)"""
+    with sync_status_lock:
+        status = dict(sync_status)
+    now = status['finished'] or time.time()
+    status['elapsed'] = int(now - status['started']) if status['started'] else 0
+    return jsonify(status)
 
 @app.route('/download/<filename>')
 def download_file(filename):

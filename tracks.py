@@ -17,6 +17,7 @@ from spotipy.oauth2 import SpotifyClientCredentials
 from spotify_utils import (
     safe_spotify_artist,
     safe_spotify_artist_top_tracks,
+    spotify_request_with_retry,
     rate_limit_delay
 )
 
@@ -50,14 +51,22 @@ token = util.prompt_for_user_token(
     scope='playlist-modify-private',     
     redirect_uri="http://localhost:8888/callback"
 )
-sp = spotipy.Spotify(auth=token)
+# No retries inside spotipy: on a 429 it would sleep for the whole
+# Retry-After time (can be hours) without a word, which looks like a hang.
+# spotify_utils retries instead, logs the wait and gives up on long waits.
+sp = spotipy.Spotify(auth=token, retries=0, status_retries=0, requests_timeout=10)
+
+
+def progress(msg):
+  print(msg, flush=True)
 
 # Remove all tracks from playlist
+progress("Clearing the playlist...")
 try:
-  sp.playlist_replace_items(TOPPEN_ID, track_add_lst)
-except:
-  print("Failed to remove old list items!")
-  exit()
+  spotify_request_with_retry(sp.playlist_replace_items, TOPPEN_ID, track_add_lst)
+except Exception as error:
+  print("Failed to remove old list items!", error)
+  sys.exit(1)
 
 scope = 'playlist-modify-public'
 try:
@@ -86,21 +95,32 @@ con = sqlite3.connect('toppen.sqlite3')
 cur = con.cursor()
 cur_write = con.cursor()
 
-for row in cur.execute('SELECT * FROM artists WHERE bInactivate = 0 OR bInactivate IS NULL ORDER BY name,id'):
-  
+rows = cur.execute('SELECT * FROM artists WHERE bInactivate = 0 OR bInactivate IS NULL ORDER BY name,id').fetchall()
+total = len(rows)
+added = 0
+errors = 0
+started = time.monotonic()
+progress(f"Building playlist from {total} artists")
+
+for i, row in enumerate(rows, 1):
+
   # Get artist id
   urn = row[TBL_ID]
+  elapsed = int(time.monotonic() - started)
+  progress(f"[{i:3d}/{total}] {row[TBL_NAME]} ({elapsed // 60}:{elapsed % 60:02d})")
 
   # Use safe Spotify calls with retry handling
   artist = safe_spotify_artist(sp, urn)
   if not artist:
     logger.error(f"Failed to get artist data for URN: {urn}")
+    errors += 1
     continue
   
   # Get top tracks for artist
   tracks = safe_spotify_artist_top_tracks(sp, urn)
   if not tracks:
     logger.error(f"Failed to get top tracks for {artist['name']} (URN: {urn})")
+    errors += 1
     continue
 
   track_items = [item for item in tracks.get('tracks', []) if item]
@@ -124,21 +144,26 @@ for row in cur.execute('SELECT * FROM artists WHERE bInactivate = 0 OR bInactiva
         ])
   except sqlite3.Error as er:
     logger.error("Failed to store tracks for %s: %s", artist['name'], er)
+    errors += 1
     continue
 
   # Add tracks to playlist -  pp['id']
   if (len(track_add_lst) > 0):
     try:
-      sp.user_playlist_add_tracks(username, TOPPEN_ID, track_add_lst, position=None)
+      spotify_request_with_retry(sp.playlist_add_items, TOPPEN_ID, track_add_lst)
+      added += len(track_add_lst)
     except Exception as error:
-      print("* * * * * * * ------> Failed to add tracks to playlist " + list_name + " for " + artist['name'] + " - '" + item['name'] + "'")
+      print("* * * * * * * ------> Failed to add tracks to playlist " + list_name + " for " + artist['name'], flush=True)
       logger.error("Failed to add tracks to playlist: %s", error)
-      #print(pp['id'])
-      print(track_add_lst, len(track_add_lst))
+      print(track_add_lst, len(track_add_lst), flush=True)
+      errors += 1
       continue
 
   # Add rate limiting delay between artists
   rate_limit_delay()
+
+elapsed = int(time.monotonic() - started)
+progress(f"Done in {elapsed // 60}:{elapsed % 60:02d}: {added} tracks added to the playlist, {errors} errors")
 
 # try:
 #   print(track_add_lst)
