@@ -52,13 +52,15 @@ try:
 except Exception as e:
     logger.warning(f"Spotify credentials not configured: {e}. Some features may not work.")
 
-sync_tracks_lock = Lock()
-
-# Progress of the running (or last) track synchronization, read by
-# /sync/tracks/status so the page can show what is going on.
-sync_status_lock = Lock()
-sync_status = {
+# One background job at a time (track sync, toplist or all lists). Its
+# progress is served by /jobs/status and shown on the pages while it runs,
+# so a long Spotify update no longer runs inside a web request.
+job_lock = Lock()
+job_status_lock = Lock()
+job_status = {
+    'job': '',              # sync, toplist, all
     'state': 'idle',        # idle, running, done, failed
+    'step': '',
     'current': 0,
     'total': 0,
     'artist': '',
@@ -70,9 +72,35 @@ sync_status = {
 }
 
 
-def set_sync_status(**fields):
-    with sync_status_lock:
-        sync_status.update(fields)
+def set_job_status(**fields):
+    with job_status_lock:
+        job_status.update(fields)
+
+
+def start_job(name, target, *args):
+    """Run target(*args) in a background thread. False if a job is already running."""
+    if not job_lock.acquire(blocking=False):
+        return False
+    set_job_status(job=name, state='running', step='', current=0, total=0, artist='',
+                   tracks=0, errors=0, started=time.time(), finished=None, message='Startar...')
+
+    def run():
+        try:
+            target(*args)
+        except Exception as e:
+            logger.exception("Background job %s failed", name)
+            set_job_status(state='failed', finished=time.time(), message=f'Fel: {e}')
+        finally:
+            job_lock.release()
+
+    Thread(target=run, daemon=True).start()
+    return True
+
+
+def is_spotify_id(urn):
+    """Artists added by hand have ids like local:xxxx and are not on Spotify"""
+    return bool(urn) and not str(urn).startswith('local:')
+
 
 def get_db_connection():
     """Get database connection"""
@@ -81,27 +109,100 @@ def get_db_connection():
     return conn
 
 
-def sync_tracks_from_spotify():
-    """Fetch Spotify top tracks for all active artists and store them in the database."""
-    if not sync_tracks_lock.acquire(blocking=False):
-        logger.warning("Track synchronization is already running")
-        return
+def update_artists_from_spotify():
+    """Update popularity, followers, link and pictures of the active artists.
 
+    Returns (updated, errors). Progress goes to job_status.
+    """
+    conn = get_db_connection()
     try:
-        _sync_tracks_from_spotify()
+        rows = conn.execute(
+            'SELECT * FROM artists WHERE bInactivate = 0 ORDER BY name, id'
+        ).fetchall()
+        total = len(rows)
+        updated = 0
+        errors = 0
+        set_job_status(step='Uppdaterar artister från Spotify', total=total, current=0)
+
+        for i, row in enumerate(rows, 1):
+            urn = row['id']
+            set_job_status(current=i, artist=row['name'] or urn, errors=errors)
+            if not is_spotify_id(urn):
+                continue
+
+            artist = safe_spotify_artist(sp, urn)
+            if not artist:
+                logger.error(f"Failed to get artist data for {urn}")
+                errors += 1
+                continue
+
+            logger.info("[%d/%d] Updating: %s", i, total, artist['name'])
+            picture_large = artist['images'][0]['url'] if len(artist['images']) > 0 else ""
+            picture_small = artist['images'][1]['url'] if len(artist['images']) > 1 else ""
+            with conn:
+                conn.execute('''
+                    UPDATE artists
+                    SET name = ?, popularity = ?, followers = ?, link = ?,
+                        picture_small = ?, picture_large = ?
+                    WHERE id = ?
+                ''', [artist['name'].replace('"', "''"), artist['popularity'],
+                      artist['followers']['total'], artist['external_urls']['spotify'],
+                      picture_small, picture_large, urn])
+            updated += 1
+
+            # Small delay between requests to be respectful
+            rate_limit_delay()
+
+        set_job_status(errors=errors, artist='')
+        return updated, errors
     finally:
-        sync_tracks_lock.release()
+        conn.close()
 
 
-def _sync_tracks_from_spotify():
-    """Run one Spotify track synchronization job."""
+def generate_job(update_spotify, include_songs):
+    """Background job for 'Generera topplista' (toplist) and 'Generera alla' (all)."""
+    messages = []
+    errors = []
+
+    if update_spotify:
+        if sp:
+            updated, failed = update_artists_from_spotify()
+            messages.append(f'{updated} artister uppdaterade från Spotify')
+            if failed:
+                errors.append(f'{failed} artister kunde inte hämtas från Spotify')
+        else:
+            errors.append('Spotify är inte konfigurerat, artisterna uppdaterades inte')
+
+    generated = 0
+    set_job_status(step='Genererar topplista', artist='', current=0, total=0)
+    try:
+        messages.append(f'Topplista: {generate_html_toplist()}')
+        generated += 1
+    except Exception as e:
+        logger.exception("Error generating toplist")
+        errors.append(f'Topplistan misslyckades: {e}')
+
+    if include_songs:
+        set_job_status(step='Genererar låtlista')
+        try:
+            messages.append(f'Låtlista: {generate_html_songs()}')
+            generated += 1
+        except Exception as e:
+            logger.exception("Error generating songs list")
+            errors.append(f'Låtlistan misslyckades: {e}')
+
+    set_job_status(state='done' if generated else 'failed',
+                   step='', finished=time.time(), errors=len(errors),
+                   message=' | '.join(messages + errors))
+
+
+def sync_tracks_job():
+    """Fetch Spotify top tracks for all active artists and store them in the database."""
     if not sp:
         logger.error("Spotify client is not configured; cannot sync tracks")
-        set_sync_status(state='failed', message='Spotify är inte konfigurerat', finished=time.time())
+        set_job_status(state='failed', message='Spotify är inte konfigurerat', finished=time.time())
         return
 
-    set_sync_status(state='running', current=0, total=0, artist='', tracks=0, errors=0,
-                    started=time.time(), finished=None, message='Startar...')
     conn = get_db_connection()
     try:
         artist_rows = conn.execute(
@@ -111,12 +212,14 @@ def _sync_tracks_from_spotify():
         track_count = 0
         error_count = 0
         total = len(artist_rows)
-        set_sync_status(total=total, message='')
+        set_job_status(total=total, step='Hämtar låtar från Spotify', message='')
 
         for i, row in enumerate(artist_rows, 1):
             urn = row['id']
-            set_sync_status(current=i, artist=row['name'] or urn, tracks=track_count, errors=error_count)
+            set_job_status(current=i, artist=row['name'] or urn, tracks=track_count, errors=error_count)
             logger.info("[%d/%d] Syncing tracks for %s", i, total, row['name'] or urn)
+            if not is_spotify_id(urn):
+                continue
 
             artist = safe_spotify_artist(sp, urn)
             if not artist:
@@ -159,12 +262,12 @@ def _sync_tracks_from_spotify():
             track_count,
             error_count,
         )
-        set_sync_status(state='done', tracks=track_count, errors=error_count, artist='',
+        set_job_status(state='done', tracks=track_count, errors=error_count, artist='',
                         finished=time.time(),
                         message=f'{track_count} låtar från {total} artister, {error_count} fel')
     except Exception as e:
         logger.exception("Error syncing tracks from Spotify")
-        set_sync_status(state='failed', finished=time.time(), message=f'Fel: {e}')
+        set_job_status(state='failed', finished=time.time(), message=f'Fel: {e}')
     finally:
         conn.close()
 
@@ -723,74 +826,15 @@ def generate_menu():
 
 @app.route('/generate/toplist', methods=['GET', 'POST'])
 def generate_toplist():
-    """Generate HTML toplist (same as ht.py)"""
+    """Generate HTML toplist (same as ht.py), in the background"""
     if request.method == 'POST':
         update_spotify = request.form.get('update_spotify') == 'on'
-        
-        try:
-            # Update artist data from Spotify if requested
-            if update_spotify and sp:
-                conn = get_db_connection()
-                cur = conn.cursor()
-                
-                update_count = 0
-                error_count = 0
-                for row in cur.execute('SELECT * FROM artists ORDER BY id'):
-                    urn = row['id']
-                    
-                    # Use safe Spotify artist call with retry handling
-                    artist = safe_spotify_artist(sp, urn)
-                    if not artist:
-                        logger.error(f"Failed to get artist data for {urn}")
-                        error_count += 1
-                        continue
-                    
-                    print(f"Updating: {artist['name']}")
-                    
-                    if row['bInactivate'] != 0:
-                        continue
-                        
-                    name = artist['name'].replace('"', "''")
-                    popularity = artist['popularity']
-                    followers = artist['followers']['total']
-                    link = artist['external_urls']['spotify']
-                    picture_small = ""
-                    picture_large = ""
-                    
-                    if len(artist['images']) > 0:
-                        picture_large = artist['images'][0]['url']
-                    if len(artist['images']) > 1:
-                        picture_small = artist['images'][1]['url']
-                    
-                    conn.execute('''
-                        UPDATE artists 
-                        SET name = ?, popularity = ?, followers = ?, link = ?, 
-                            picture_small = ?, picture_large = ?
-                        WHERE id = ?
-                    ''', [name, popularity, followers, link, picture_small, picture_large, urn])
-                    
-                    update_count += 1
-                    
-                    # Add small delay between requests to be respectful
-                    rate_limit_delay()
-                
-                conn.commit()
-                conn.close()
-                
-                if error_count > 0:
-                    flash(f'Updated {update_count} artists from Spotify. {error_count} errors encountered.', 'warning')
-                else:
-                    flash(f'Updated {update_count} artists from Spotify', 'success')
-            
-            # Generate HTML file
-            filename = generate_html_toplist()
-            flash(f'HTML toplist generated: {filename}', 'success')
-            
-            return redirect(url_for('generate_toplist'))
-            
-        except Exception as e:
-            flash(f'Error generating toplist: {e}', 'error')
-    
+        if start_job('toplist', generate_job, update_spotify, False):
+            flash('Genereringen startade. Förloppet visas nedan.', 'success')
+        else:
+            flash('Ett annat jobb körs redan, vänta tills det är klart.', 'warning')
+        return redirect(url_for('generate_toplist'))
+
     # Show form - get stats
     conn = get_db_connection()
     artist_count = conn.execute('SELECT COUNT(*) FROM artists').fetchone()[0]
@@ -820,125 +864,15 @@ def generate_songs():
 
 @app.route('/generate/all', methods=['GET', 'POST'])
 def generate_all():
-    """Generate all lists (toplist and songs) in one run"""
+    """Generate all lists (toplist and songs) in one run, in the background"""
     if request.method == 'POST':
         update_spotify = request.form.get('update_spotify') == 'on'
-        
-        results = {
-            'toplist_file': None,
-            'songs_file': None,
-            'update_count': 0,
-            'error_count': 0,
-            'errors': []
-        }
-        
-        try:
-            logger.info("Starting batch generation of all lists...")
-            
-            # Step 1: Update artist data from Spotify if requested
-            if update_spotify and sp:
-                logger.info("Updating artist data from Spotify...")
-                conn = get_db_connection()
-                cur = conn.cursor()
-                
-                for row in cur.execute('SELECT * FROM artists ORDER BY id'):
-                    urn = row['id']
-                    
-                    # Use safe Spotify artist call with retry handling
-                    artist = safe_spotify_artist(sp, urn)
-                    if not artist:
-                        logger.error(f"Failed to get artist data for {urn}")
-                        results['error_count'] += 1
-                        results['errors'].append(f"Failed to update artist {urn}")
-                        continue
-                    
-                    print(f"Updating: {artist['name']}")
-                    
-                    if row['bInactivate'] != 0:
-                        continue
-                        
-                    name = artist['name'].replace('"', "''")
-                    popularity = artist['popularity']
-                    followers = artist['followers']['total']
-                    link = artist['external_urls']['spotify']
-                    picture_small = ""
-                    picture_large = ""
-                    
-                    if len(artist['images']) > 0:
-                        picture_large = artist['images'][0]['url']
-                    if len(artist['images']) > 1:
-                        picture_small = artist['images'][1]['url']
-                    
-                    conn.execute('''
-                        UPDATE artists 
-                        SET name = ?, popularity = ?, followers = ?, link = ?, 
-                            picture_small = ?, picture_large = ?
-                        WHERE id = ?
-                    ''', [name, popularity, followers, link, picture_small, picture_large, urn])
-                    
-                    results['update_count'] += 1
-                    
-                    # Add small delay between requests to be respectful
-                    rate_limit_delay()
-                
-                conn.commit()
-                conn.close()
-                logger.info(f"Updated {results['update_count']} artists from Spotify")
-            
-            # Step 2: Generate HTML toplist
-            logger.info("Generating HTML toplist...")
-            logger.info("Toplist uses DB-only mode (no Spotify API calls during static generation)")
-            try:
-                results['toplist_file'] = generate_html_toplist()
-                logger.info(f"Toplist generated: {results['toplist_file']}")
-            except Exception as e:
-                error_msg = f"Error generating toplist: {str(e)}"
-                logger.error(error_msg)
-                results['errors'].append(error_msg)
-                results['error_count'] += 1
-            
-            # Step 3: Generate HTML songs list
-            logger.info("Generating HTML songs list...")
-            try:
-                results['songs_file'] = generate_html_songs()
-                logger.info(f"Songs list generated: {results['songs_file']}")
-            except Exception as e:
-                error_msg = f"Error generating songs list: {str(e)}"
-                logger.error(error_msg)
-                results['errors'].append(error_msg)
-                results['error_count'] += 1
-            
-            # Prepare success/error messages
-            success_messages = []
-            if results['toplist_file']:
-                success_messages.append(f"HTML toplist generated: {results['toplist_file']}")
-            if results['songs_file']:
-                success_messages.append(f"HTML songs list generated: {results['songs_file']}")
-            if results['update_count'] > 0:
-                success_messages.append(f"Updated {results['update_count']} artists from Spotify")
-            
-            # Flash messages based on results
-            if success_messages:
-                flash(" | ".join(success_messages), 'success')
-            
-            if results['errors']:
-                error_summary = f"{results['error_count']} errors occurred: " + " | ".join(results['errors'][:3])
-                if len(results['errors']) > 3:
-                    error_summary += f" (and {len(results['errors']) - 3} more...)"
-                flash(error_summary, 'warning')
-            
-            logger.info(f"Batch generation completed. Success: {len(success_messages)}, Errors: {results['error_count']}")
-            
-            return redirect(url_for('generate_all'))
-            
-        except Exception as e:
-            error_msg = f'Critical error during batch generation: {str(e)}'
-            logger.error(error_msg)
-            import traceback
-            traceback.print_exc()
-            flash(error_msg, 'error')
-            return redirect(url_for('generate_all'))
-    
+        if start_job('all', generate_job, update_spotify, True):
+            flash('Genereringen startade. Förloppet visas nedan.', 'success')
+        else:
+            flash('Ett annat jobb körs redan, vänta tills det är klart.', 'warning')
+        return redirect(url_for('generate_all'))
+
     # Show form - get stats for GET request
     conn = get_db_connection()
     artist_count = conn.execute('SELECT COUNT(*) FROM artists').fetchone()[0]
@@ -957,25 +891,16 @@ def generate_all():
 
 @app.route('/sync/tracks', methods=['GET', 'POST'])
 def sync_tracks():
-    """Sync tracks from Spotify (same as tracks.py)"""
+    """Sync tracks from Spotify (same as tracks.py), in the background"""
     if request.method == 'POST':
-        try:
-            if not sp:
-                flash('Spotify not configured', 'error')
-                return redirect(url_for('sync_tracks'))
-            if sync_tracks_lock.locked():
-                flash('En låtsynkronisering körs redan.', 'warning')
-            else:
-                set_sync_status(state='running', current=0, total=0, artist='', tracks=0, errors=0,
-                                started=time.time(), finished=None, message='Startar...')
-                Thread(target=sync_tracks_from_spotify, daemon=True).start()
-                flash('Synkronisering startade i bakgrunden. Du kan lämna sidan medan jobbet körs.', 'success')
-            
-        except Exception as e:
-            flash(f'Error syncing tracks: {e}', 'error')
-        
+        if not sp:
+            flash('Spotify not configured', 'error')
+        elif start_job('sync', sync_tracks_job):
+            flash('Synkronisering startade i bakgrunden. Du kan lämna sidan medan jobbet körs.', 'success')
+        else:
+            flash('Ett annat jobb körs redan, vänta tills det är klart.', 'warning')
         return redirect(url_for('sync_tracks'))
-    
+
     # Show form - get stats
     conn = get_db_connection()
     artist_count = conn.execute('SELECT COUNT(*) FROM artists').fetchone()[0]
@@ -989,11 +914,11 @@ def sync_tracks():
                          estimated_time=estimated_time,
                          spotify_configured=sp is not None)
 
-@app.route('/sync/tracks/status')
-def sync_tracks_status():
-    """Progress of the track synchronization (polled by the sync page)"""
-    with sync_status_lock:
-        status = dict(sync_status)
+@app.route('/jobs/status')
+def jobs_status():
+    """Progress of the running (or last) background job, polled by the pages"""
+    with job_status_lock:
+        status = dict(job_status)
     now = status['finished'] or time.time()
     status['elapsed'] = int(now - status['started']) if status['started'] else 0
     return jsonify(status)
