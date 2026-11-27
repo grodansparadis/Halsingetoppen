@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+
+{% block title %}Spotify-spellistan - Hälsingetoppen Admin{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-12">
+        <nav aria-label="breadcrumb">
+            <ol class="breadcrumb">
+                <li class="breadcrumb-item"><a href="{{ url_for('index') }}">Dashboard</a></li>
+                <li class="breadcrumb-item"><a href="{{ url_for('generate_menu') }}">Generera</a></li>
+                <li class="breadcrumb-item active">Spotify-spellistan</li>
+            </ol>
+        </nav>
+
+        <h1><i class="fab fa-spotify me-2"></i>Uppdatera Spotify-spellistan</h1>
+        <p class="text-muted">
+            Ersätter låtarna i
+            <a href="https://open.spotify.com/playlist/{{ playlist_id }}" target="_blank" rel="noopener">spellistan Hälsingetoppen</a>
+            med top tracks för alla aktiva artister.
+        </p>
+    </div>
+</div>
+
+{% include "_job_progress.html" %}
+
+<div class="row">
+    <div class="col-md-8">
+        {% if not logged_in %}
+        <div class="card mb-3 border-warning">
+            <div class="card-header">
+                <h5 class="mb-0"><i class="fas fa-sign-in-alt me-2"></i>Logga in på Spotify</h5>
+            </div>
+            <div class="card-body">
+                <p>{{ login_text }}. Spellistan kan bara ändras av sin ägare, därför behövs en inloggning (en gång, den sparas sedan).</p>
+                <ol>
+                    <li class="mb-2">
+                        <a href="{{ auth_url }}" target="_blank" rel="noopener" class="btn btn-success btn-sm">
+                            <i class="fab fa-spotify me-1"></i>Logga in på Spotify
+                        </a>
+                        (öppnas i en ny flik)
+                    </li>
+                    <li class="mb-2">
+                        Efter inloggningen skickas webbläsaren till <code>{{ redirect_uri }}</code>.
+                        Om sidan där inte kan visas är det som det ska: kopiera hela adressen från adressfältet
+                        (den innehåller <code>?code=</code>) och klistra in den här.
+                    </li>
+                </ol>
+                <form method="POST" action="{{ url_for('spotify_code') }}" class="d-flex gap-2">
+                    <input type="text" name="response_url" class="form-control" required
+                           placeholder="{{ redirect_uri }}?code=...">
+                    <button type="submit" class="btn btn-primary text-nowrap">Spara inloggning</button>
+                </form>
+                <p class="small text-muted mt-3 mb-0">
+                    Vill du slippa klistra in: lägg till <code>http://127.0.0.1:5000/spotify/callback</code> som
+                    redirect URI under appens inställningar i Spotify Developer Dashboard och sätt miljövariabeln
+                    <code>SPOTIPY_REDIRECT_URI</code> till samma adress. Då kommer du tillbaka hit direkt efter inloggningen.
+                </p>
+            </div>
+        </div>
+        {% endif %}
+
+        <div class="card">
+            <div class="card-header">
+                <h5 class="mb-0">Uppdatera spellistan</h5>
+            </div>
+            <div class="card-body">
+                <form method="POST">
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" id="sync_first" name="sync_first" checked>
+                        <label class="form-check-label" for="sync_first">
+                            <strong>Hämta låtar från Spotify först</strong>
+                        </label>
+                        <div class="form-text">
+                            Hämtar top tracks för alla aktiva artister (som Synkronisera låtar, ett par minuter).
+                            Utan detta används låtarna som redan finns i databasen.
+                        </div>
+                    </div>
+                    <div class="text-end">
+                        <a href="{{ url_for('generate_menu') }}" class="btn btn-secondary me-2">Avbryt</a>
+                        <button type="submit" class="btn btn-success" {% if not logged_in %}disabled{% endif %}>
+                            <i class="fab fa-spotify me-1"></i>Uppdatera spellistan
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-4">
+        <div class="card">
+            <div class="card-header">
+                <h5><i class="fas fa-chart-bar me-2"></i>Status</h5>
+            </div>
+            <div class="card-body">
+                <table class="table table-borderless table-sm mb-0">
+                    <tr>
+                        <td><strong>Spotify-konto:</strong></td>
+                        <td>
+                            {% if logged_in %}
+                                <span class="badge bg-success">{{ login_text }}</span>
+                            {% else %}
+                                <span class="badge bg-warning text-dark">Inte inloggad</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <td><strong>Låtar i databasen:</strong></td>
+                        <td>{{ track_count }}</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Spellista:</strong></td>
+                        <td><code>{{ playlist_id }}</code></td>
+                    </tr>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

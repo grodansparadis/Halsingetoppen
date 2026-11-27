@@ -7,8 +7,9 @@ A Flask-based web interface for managing the artists and tracks database.
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_file
 import sqlite3
 import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
-from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyClientCredentials, SpotifyOAuth
+from spotipy.cache_handler import CacheFileHandler
+from spotipy.exceptions import SpotifyException, SpotifyOauthError
 from datetime import datetime, date
 from email.message import EmailMessage
 import smtplib
@@ -196,13 +197,11 @@ def generate_job(update_spotify, include_songs):
                    message=' | '.join(messages + errors))
 
 
-def sync_tracks_job():
-    """Fetch Spotify top tracks for all active artists and store them in the database."""
-    if not sp:
-        logger.error("Spotify client is not configured; cannot sync tracks")
-        set_job_status(state='failed', message='Spotify är inte konfigurerat', finished=time.time())
-        return
+def sync_tracks_to_db():
+    """Fetch Spotify top tracks for all active artists and store them in the database.
 
+    Returns (tracks, errors, artists). Progress goes to job_status.
+    """
     conn = get_db_connection()
     try:
         artist_rows = conn.execute(
@@ -257,19 +256,105 @@ def sync_tracks_job():
 
             rate_limit_delay()
 
-        logger.info(
-            "Synced %s tracks from Spotify with %s errors",
-            track_count,
-            error_count,
-        )
-        set_job_status(state='done', tracks=track_count, errors=error_count, artist='',
-                        finished=time.time(),
-                        message=f'{track_count} låtar från {total} artister, {error_count} fel')
-    except Exception as e:
-        logger.exception("Error syncing tracks from Spotify")
-        set_job_status(state='failed', finished=time.time(), message=f'Fel: {e}')
+        logger.info("Synced %s tracks from Spotify with %s errors", track_count, error_count)
+        set_job_status(tracks=track_count, errors=error_count, artist='')
+        return track_count, error_count, total
     finally:
         conn.close()
+
+
+def sync_tracks_job():
+    """Background job for 'Synkronisera låtar'"""
+    if not sp:
+        logger.error("Spotify client is not configured; cannot sync tracks")
+        set_job_status(state='failed', message='Spotify är inte konfigurerat', finished=time.time())
+        return
+    track_count, error_count, total = sync_tracks_to_db()
+    set_job_status(state='done', finished=time.time(),
+                   message=f'{track_count} låtar från {total} artister, {error_count} fel')
+
+
+# ---------------------------------------------------------------------------
+# Spotify playlist (needs the owner's login, not only the app credentials)
+# ---------------------------------------------------------------------------
+
+PLAYLIST_ID = os.getenv('TOPPEN_PLAYLIST_ID', '7zXnbJOPoNFnQmp8JfiwZ4')
+PLAYLIST_USER = os.getenv('TOPPEN_SPOTIFY_USER', 'grodansparadis')
+PLAYLIST_SCOPE = 'playlist-modify-public playlist-modify-private'
+# The redirect URI must be one registered for the app in the Spotify
+# developer dashboard. If it does not point to /spotify/callback here, the
+# login page lets the user paste the address the browser ended up on.
+PLAYLIST_REDIRECT_URI = (os.getenv('SPOTIPY_REDIRECT_URI')
+                         or os.getenv('SPOTIPY_CLIENT_REDIRECT_URL')
+                         or 'http://localhost:8888/callback')
+
+
+def playlist_oauth():
+    """OAuth manager for the playlist owner. Shares its token cache with tracks.py."""
+    return SpotifyOAuth(scope=PLAYLIST_SCOPE,
+                        redirect_uri=PLAYLIST_REDIRECT_URI,
+                        cache_handler=CacheFileHandler(cache_path=f'.cache-{PLAYLIST_USER}'),
+                        open_browser=False)
+
+
+def playlist_login_status():
+    """(logged_in, text) for the playlist page"""
+    try:
+        oauth = playlist_oauth()
+        if not oauth.get_cached_token():
+            return False, 'Inte inloggad på Spotify'
+        me = spotipy.Spotify(auth_manager=oauth, retries=0, status_retries=0, requests_timeout=10).me()
+        return True, f"Inloggad som {me.get('display_name') or me['id']}"
+    except SpotifyOauthError as e:
+        return False, f'Inloggningen har gått ut, logga in igen ({e.error_description or e.error})'
+    except Exception as e:
+        return False, f'Kunde inte kontrollera inloggningen: {e}'
+
+
+def playlist_job(sync_first):
+    """Background job for 'Uppdatera spellistan': replace the playlist with the
+    top tracks of all active artists (from the database, optionally synced first)."""
+    oauth = playlist_oauth()
+    if not oauth.get_cached_token():
+        raise RuntimeError('Inte inloggad på Spotify, logga in först')
+    user_sp = spotipy.Spotify(auth_manager=oauth, retries=0, status_retries=0, requests_timeout=10)
+
+    sync_text = ''
+    if sync_first:
+        if not sp:
+            raise RuntimeError('Spotify är inte konfigurerat')
+        tracks, errors, _ = sync_tracks_to_db()
+        sync_text = f'{tracks} låtar hämtade ({errors} fel) | '
+
+    set_job_status(step='Läser låtar från databasen', current=0, total=0, artist='')
+    conn = get_db_connection()
+    try:
+        rows = conn.execute('''
+            SELECT t.id FROM tracks t JOIN artists a ON a.id = t.artist_id
+            WHERE a.bInactivate = 0 OR a.bInactivate IS NULL
+            ORDER BY a.name, a.id, t.popularity DESC
+        ''').fetchall()
+    finally:
+        conn.close()
+
+    # Track ids are stored as <track id>:<artist id>; a song by two listed
+    # artists is added once.
+    track_ids = list(dict.fromkeys(row['id'].split(':')[0] for row in rows))
+    if not track_ids:
+        raise RuntimeError('Inga låtar i databasen, synkronisera låtar först')
+
+    total = len(track_ids)
+    set_job_status(step='Uppdaterar spellistan på Spotify', total=total, current=0, tracks=0, errors=0)
+    # Replace with the first 100 (clears the old list), then add 100 at a time
+    spotify_request_with_retry(user_sp.playlist_replace_items, PLAYLIST_ID, track_ids[:100])
+    set_job_status(current=min(100, total), tracks=min(100, total))
+    for start in range(100, total, 100):
+        spotify_request_with_retry(user_sp.playlist_add_items, PLAYLIST_ID, track_ids[start:start + 100])
+        set_job_status(current=min(start + 100, total), tracks=min(start + 100, total))
+        rate_limit_delay()
+
+    set_job_status(state='done', step='', finished=time.time(),
+                   message=f'{sync_text}Spellistan har nu {total} låtar')
 
 
 def send_artist_tip_email(
@@ -913,6 +998,80 @@ def sync_tracks():
                          track_count=track_count,
                          estimated_time=estimated_time,
                          spotify_configured=sp is not None)
+
+@app.route('/playlist', methods=['GET', 'POST'])
+def playlist():
+    """Update the Hälsingetoppen playlist on Spotify (same as tracks.py), in the background"""
+    if request.method == 'POST':
+        sync_first = request.form.get('sync_first') == 'on'
+        if start_job('playlist', playlist_job, sync_first):
+            flash('Uppdateringen av spellistan startade. Förloppet visas nedan.', 'success')
+        else:
+            flash('Ett annat jobb körs redan, vänta tills det är klart.', 'warning')
+        return redirect(url_for('playlist'))
+
+    logged_in, login_text = playlist_login_status()
+    conn = get_db_connection()
+    track_count = conn.execute('''
+        SELECT COUNT(DISTINCT substr(t.id, 1, instr(t.id, ':') - 1))
+        FROM tracks t JOIN artists a ON a.id = t.artist_id
+        WHERE a.bInactivate = 0 OR a.bInactivate IS NULL
+    ''').fetchone()[0]
+    conn.close()
+    auth_url = None if logged_in else playlist_oauth().get_authorize_url()
+    return render_template('playlist.html',
+                           logged_in=logged_in,
+                           login_text=login_text,
+                           auth_url=auth_url,
+                           redirect_uri=PLAYLIST_REDIRECT_URI,
+                           playlist_id=PLAYLIST_ID,
+                           playlist_user=PLAYLIST_USER,
+                           track_count=track_count,
+                           spotify_configured=sp is not None)
+
+
+def finish_spotify_login(response_url_or_code):
+    """Exchange the code from the Spotify login for a token (saved in the cache)"""
+    oauth = playlist_oauth()
+    text = response_url_or_code.strip()
+    if '://' in text:
+        # parse_response_code returns the whole text when there is no code
+        error, code = SpotifyOAuth.parse_auth_response_url(text)
+        if error:
+            raise ValueError(f'Spotify svarade: {error}')
+        if not code:
+            raise ValueError('Ingen kod (?code=) hittades i adressen')
+    else:
+        code = text
+    if not code:
+        raise ValueError('Ingen adress angavs')
+    oauth.get_access_token(code, as_dict=False, check_cache=False)
+
+
+@app.route('/spotify/callback')
+def spotify_callback():
+    """Spotify login redirect, when the redirect URI points here"""
+    if request.args.get('error'):
+        flash(f"Spotify-inloggningen avbröts: {request.args['error']}", 'error')
+    else:
+        try:
+            finish_spotify_login(request.url)
+            flash('Inloggad på Spotify.', 'success')
+        except Exception as e:
+            flash(f'Spotify-inloggningen misslyckades: {e}', 'error')
+    return redirect(url_for('playlist'))
+
+
+@app.route('/spotify/code', methods=['POST'])
+def spotify_code():
+    """The address the browser ended up on after the Spotify login, pasted by the user"""
+    try:
+        finish_spotify_login(request.form.get('response_url', ''))
+        flash('Inloggad på Spotify.', 'success')
+    except Exception as e:
+        flash(f'Spotify-inloggningen misslyckades: {e}', 'error')
+    return redirect(url_for('playlist'))
+
 
 @app.route('/jobs/status')
 def jobs_status():

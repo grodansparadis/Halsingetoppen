@@ -149,10 +149,27 @@
                     <li>Hämtar top 10 tracks per artist</li>
                     <li>Uppdaterar popularitet</li>
                     <li>Ersätter all låtdata</li>
-                    <li>Kan uppdatera Spotify-spellista</li>
+                    <li>Uppdaterar inte spellistan (se nedan)</li>
                 </ul>
                 <a href="{{ url_for('sync_tracks') }}" class="btn btn-info w-100" id="syncTracksBtn">
                     <i class="fas fa-sync me-1"></i>Synkronisera låtar
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Spotify playlist -->
+<div class="row mt-4">
+    <div class="col-12">
+        <div class="card border-success">
+            <div class="card-header bg-success text-white">
+                <h5 class="mb-0"><i class="fab fa-spotify me-2"></i>Uppdatera Spotify-spellistan</h5>
+            </div>
+            <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-3">
+                <p class="mb-0">Ersätter låtarna i spellistan Hälsingetoppen på Spotify med top tracks för alla aktiva artister (samma som <code>tracks.py</code>). Kräver inloggning på Spotify.</p>
+                <a href="{{ url_for('playlist') }}" class="btn btn-success" id="playlistBtn">
+                    <i class="fas fa-list-ol me-1"></i>Spellistan
                 </a>
             </div>
         </div>

@@ -48,7 +48,7 @@ else:
 
 token = util.prompt_for_user_token(
     username=username,
-    scope='playlist-modify-private',     
+    scope='playlist-modify-public playlist-modify-private',  # same as the web admin, shared cache
     redirect_uri="http://localhost:8888/callback"
 )
 # No retries inside spotipy: on a 429 it would sleep for the whole
