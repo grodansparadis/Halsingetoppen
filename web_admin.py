@@ -846,20 +846,20 @@ def generate_toplist():
                          active_artists=active_artists,
                          spotify_configured=sp is not None)
 
+def songs_job():
+    """Background job for 'Generera låtlista'"""
+    set_job_status(step='Genererar låtlista')
+    filename = generate_html_songs()
+    set_job_status(state='done', step='', finished=time.time(), message=f'Låtlista: {filename}')
+
+
 @app.route('/generate/songs', methods=['POST'])
 def generate_songs():
-    """Generate HTML songs list (same as topp_songs.py)"""
-    try:
-        print("Starting songs generation...")
-        filename = generate_html_songs()
-        print(f"Songs generation completed: {filename}")
-        flash(f'HTML songs list generated: {filename}', 'success')
-    except Exception as e:
-        print(f"Error in songs generation: {e}")
-        import traceback
-        traceback.print_exc()
-        flash(f'Error generating songs list: {str(e)}', 'error')
-    
+    """Generate HTML songs list (same as topp_songs.py), in the background"""
+    if start_job('songs', songs_job):
+        flash('Genereringen av låtlistan startade. Förloppet visas nedan.', 'success')
+    else:
+        flash('Ett annat jobb körs redan, vänta tills det är klart.', 'warning')
     return redirect(url_for('generate_menu'))
 
 @app.route('/generate/all', methods=['GET', 'POST'])
